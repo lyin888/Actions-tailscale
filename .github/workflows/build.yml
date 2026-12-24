@@ -496,11 +496,15 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          LUCI_REPOSITORY="$RUNNER_TEMP/luci-app-tailscale"
+          LUCI_REPOSITORY="$RUNNER_TEMP/luci-app-tailscale-community"
+
+          if [ -e "$LUCI_REPOSITORY" ]; then
+            rm -rf "$LUCI_REPOSITORY"
+          fi
 
           git clone \
             --depth=1 \
-            https://github.com/hongweifeng/luci-app-tailscale.git \
+            https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git \
             "$LUCI_REPOSITORY"
 
           LUCI_COMMIT="$(
@@ -513,16 +517,25 @@ jobs:
 
           echo "$LUCI_COMMIT"
 
-          LUCI_SOURCE="$LUCI_REPOSITORY/luci-app-tailscale"
+          LUCI_SOURCE="$LUCI_REPOSITORY/luci-app-tailscale-community"
 
           echo "========== LUCI SOURCE =========="
 
           echo "$LUCI_SOURCE"
 
+          if [ ! -d "$LUCI_SOURCE" ]; then
+            echo "ERROR: luci-app-tailscale-community not found at $LUCI_SOURCE"
+            ls -la "$LUCI_REPOSITORY/" || true
+            exit 1
+          fi
+
           test -f "$LUCI_SOURCE/Makefile"
 
           grep -F \
             'include $(TOPDIR)/feeds/luci/luci.mk' \
+            "$LUCI_SOURCE/Makefile" || \
+          grep -F \
+            'include ../../luci.mk' \
             "$LUCI_SOURCE/Makefile"
 
           echo "========== LUCI FILES =========="
@@ -532,13 +545,13 @@ jobs:
 
           echo "========== IMPORT LUCI =========="
 
-          mkdir -p "$SDK_DIR/package/luci-app-tailscale"
+          mkdir -p "$SDK_DIR/package/luci-app-tailscale-community"
 
           cp -a \
             "$LUCI_SOURCE/." \
-            "$SDK_DIR/package/luci-app-tailscale/"
+            "$SDK_DIR/package/luci-app-tailscale-community/"
 
-          test -f "$SDK_DIR/package/luci-app-tailscale/Makefile"
+          test -f "$SDK_DIR/package/luci-app-tailscale-community/Makefile"
 
           echo "LuCI import succeeded."
 
@@ -553,7 +566,7 @@ jobs:
 
           cd "$SDK_DIR"
 
-          LUCI_MAKEFILE="package/luci-app-tailscale/Makefile"
+          LUCI_MAKEFILE="package/luci-app-tailscale-community/Makefile"
 
           echo "========== LUCI PACKAGE =========="
 
@@ -567,7 +580,7 @@ jobs:
 
           echo "========== CHECK PACKAGE FILES =========="
 
-          find package/luci-app-tailscale \
+          find package/luci-app-tailscale-community \
             -maxdepth 5 -type f -print | sort
 
           echo "LuCI package verification succeeded."
@@ -643,7 +656,7 @@ jobs:
           echo "Parallel jobs: $BUILD_JOBS"
 
           make -j"$BUILD_JOBS" \
-            package/luci-app-tailscale/compile \
+            package/luci-app-tailscale-community/compile \
             V=s
 
       # =====================================================
@@ -673,10 +686,10 @@ jobs:
             \( \
               -name 'tailscale*.ipk' -o \
               -name 'tailscale*.apk' -o \
-              -name 'luci-app-tailscale*.ipk' -o \
-              -name 'luci-app-tailscale*.apk' -o \
-              -name 'luci-i18n-tailscale-zh-cn*.ipk' -o \
-              -name 'luci-i18n-tailscale-zh-cn*.apk' \
+              -name 'luci-app-tailscale-community*.ipk' -o \
+              -name 'luci-app-tailscale-community*.apk' -o \
+              -name 'luci-i18n-tailscale-community-zh-cn*.ipk' -o \
+              -name 'luci-i18n-tailscale-community-zh-cn*.apk' \
             \) \
             -print \
             -exec cp -v {} "$DIST_DIR/" \;
@@ -697,7 +710,7 @@ jobs:
           find "$DIST_DIR" \
             -maxdepth 1 \
             -type f \
-            -name 'luci-app-tailscale*' | grep -q .
+            -name 'luci-app-tailscale-community*' | grep -q .
 
           echo "========== VERIFY PACKAGE FORMAT =========="
 
@@ -729,7 +742,8 @@ jobs:
           Target: x86-64
           SDK: $SDK_URL
           Tailscale version: $TAILSCALE_VERSION
-          LuCI repository: https://github.com/hongweifeng/luci-app-tailscale
+          LuCI repository: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
+          LuCI path: luci-app-tailscale-community
           LuCI commit: $LUCI_COMMIT
           Build date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
           Build commit: $GITHUB_SHA
@@ -798,7 +812,7 @@ jobs:
             ### Included packages
 
             - Tailscale
-            - LuCI Tailscale
+            - LuCI Tailscale Community
             - Chinese translation package (if provided by the source)
 
             ### Verification
@@ -813,4 +827,4 @@ jobs:
 
             ### LuCI source
 
-            https://github.com/hongweifeng/luci-app-tailscale
+            https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
