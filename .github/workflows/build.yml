@@ -7,7 +7,7 @@ on:
     branches:
       - main
     paths:
-      - 'feeds/packages/net/Tailscale/**'
+      - 'feeds/packages/net/tailscale/**'
       - '.github/workflows/build.yml'
 
   release:
@@ -188,7 +188,7 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          TAILSCALE_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/Tailscale"
+          TAILSCALE_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
 
           echo "========== SOURCE DIRECTORY =========="
           echo "$TAILSCALE_SOURCE"
@@ -422,7 +422,7 @@ jobs:
 
           cd "$SDK_DIR"
 
-          TAILSCALE_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/Tailscale"
+          TAILSCALE_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
 
           TAILSCALE_TARGET="$SDK_DIR/feeds/packages/net/tailscale"
 
