@@ -1,4 +1,4 @@
-name: Build Tailscale for ImmortalWrt x86-64
+name: Build Tailscale and LuCI for ImmortalWrt x86-64
 
 on:
   workflow_dispatch:
@@ -23,12 +23,14 @@ concurrency:
 
 env:
   SDK_URL: https://github.com/lyin888/Actions-x64/releases/download/2026.11.03-061400/immortalwrt-sdk-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-  SDK_SHA256: ""
+  # 可选：填入 SDK 压缩包 SHA256；留空时仍会执行 zstd 完整性检查。
+  SDK_SHA256: ''
   PACKAGES_BRANCH: master
+  LUCI_REPOSITORY: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git
 
 jobs:
   build:
-    name: Build Tailscale and LuCI
+    name: Build Tailscale, LuCI and Chinese translation
     runs-on: ubuntu-24.04
     timeout-minutes: 180
 
@@ -36,156 +38,316 @@ jobs:
       # =====================================================
       # 1. 获取构建仓库
       # =====================================================
+
       - name: Checkout build repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 1
 
       # =====================================================
-      # 2. 检查 runner 硬件
+      # 2. 检查 runner 性能
       # =====================================================
+
       - name: Check runner hardware
         shell: bash
         run: |
           set -Eeuo pipefail
+
           echo "========== RUNNER HARDWARE =========="
+          echo "CPU model:"
           grep -m1 'model name' /proc/cpuinfo || true
           echo "Logical CPUs: $(nproc)"
+          echo
+          echo "========== MEMORY =========="
           free -h
+          echo
+          echo "========== DISK =========="
           df -hT
+          echo
+          echo "========== OPERATING SYSTEM =========="
+          cat /etc/os-release
+          echo
+          uname -smr
 
       # =====================================================
       # 3. 自动检测编译线程
       # =====================================================
+
       - name: Detect optimal build jobs
         shell: bash
         run: |
           set -Eeuo pipefail
+
           CPU_JOBS="$(nproc)"
           MEM_AVAILABLE_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+
           if [ -z "$MEM_AVAILABLE_KB" ] || [ "$MEM_AVAILABLE_KB" -le 0 ]; then
             echo "ERROR: Cannot detect available memory"
             exit 1
           fi
 
-          MEM_JOBS=$(( MEM_AVAILABLE_KB / 1024 / 2560 ))
-          [ "$MEM_JOBS" -lt 1 ] && MEM_JOBS=1
+          # 每个并行任务预留约 2 GiB，避免 Go 编译阶段耗尽内存。
+          MEM_JOBS=$(( MEM_AVAILABLE_KB / 1024 / 2048 ))
+          if [ "$MEM_JOBS" -lt 1 ]; then
+            MEM_JOBS=1
+          fi
 
           BUILD_JOBS="$CPU_JOBS"
-          [ "$MEM_JOBS" -lt "$BUILD_JOBS" ] && BUILD_JOBS="$MEM_JOBS"
-          [ "$BUILD_JOBS" -lt 1 ] && BUILD_JOBS=1
+          if [ "$MEM_JOBS" -lt "$BUILD_JOBS" ]; then
+            BUILD_JOBS="$MEM_JOBS"
+          fi
+          if [ "$BUILD_JOBS" -lt 1 ]; then
+            BUILD_JOBS=1
+          fi
 
-          echo "BUILD_JOBS=$BUILD_JOBS" >> "$GITHUB_ENV"
-          echo "CPU_JOBS=$CPU_JOBS, MEM_JOBS=$MEM_JOBS, BUILD_JOBS=$BUILD_JOBS"
+          {
+            echo "CPU_JOBS=$CPU_JOBS"
+            echo "MEM_JOBS=$MEM_JOBS"
+            echo "BUILD_JOBS=$BUILD_JOBS"
+          } >> "$GITHUB_ENV"
+
+          echo "CPU jobs: $CPU_JOBS"
+          echo "Memory-limited jobs: $MEM_JOBS"
+          echo "Selected build jobs: $BUILD_JOBS"
 
       # =====================================================
-      # 4. 安装编译依赖
+      # 4. 安装 Ubuntu 编译依赖
       # =====================================================
+
       - name: Install build dependencies
         shell: bash
         run: |
           set -Eeuo pipefail
+
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential clang flex bison g++ g++-multilib gawk \
-            gcc-multilib gettext git libncurses-dev libssl-dev \
-            python3 python3-setuptools rsync unzip zlib1g-dev \
-            file wget curl zstd
+            build-essential \
+            clang \
+            flex \
+            bison \
+            g++ \
+            g++-multilib \
+            gawk \
+            gcc-multilib \
+            gettext \
+            git \
+            libncurses-dev \
+            libssl-dev \
+            python3 \
+            python3-setuptools \
+            rsync \
+            unzip \
+            zlib1g-dev \
+            file \
+            wget \
+            curl \
+            zstd
+
+          echo "========== TOOL VERSIONS =========="
           gcc --version
+          g++ --version
+          make --version
           python3 --version
+          git --version
           zstd --version
 
       # =====================================================
-      # 5. 下载 SDK
+      # 5. 验证仓库内的 Tailscale 软件包
       # =====================================================
+
+      - name: Verify Tailscale package source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          TS_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
+          TS_MAKEFILE="$TS_SOURCE/Makefile"
+
+          echo "========== LOCAL TAILSCALE SOURCE =========="
+          echo "$TS_SOURCE"
+
+          test -d "$TS_SOURCE"
+          test -f "$TS_MAKEFILE"
+          test -f "$TS_SOURCE/files/tailscale.init"
+          test -f "$TS_SOURCE/files/tailscale.conf"
+
+          TS_NAME="$(sed -n 's/^PKG_NAME:=//p' "$TS_MAKEFILE" | head -n 1)"
+          TS_VERSION="$(sed -n 's/^PKG_VERSION:=//p' "$TS_MAKEFILE" | head -n 1)"
+          TS_HASH="$(sed -n 's/^PKG_HASH:=//p' "$TS_MAKEFILE" | head -n 1)"
+
+          if [ "$TS_NAME" != "tailscale" ]; then
+            echo "ERROR: Expected PKG_NAME:=tailscale, got: $TS_NAME"
+            exit 1
+          fi
+
+          if [[ ! "$TS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid Tailscale PKG_VERSION: $TS_VERSION"
+            exit 1
+          fi
+
+          if [[ ! "$TS_HASH" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "ERROR: Invalid Tailscale PKG_HASH"
+            exit 1
+          fi
+
+          grep -Fq 'include ../../lang/golang/golang-package.mk' "$TS_MAKEFILE"
+          grep -Fq 'PKG_BUILD_DEPENDS:=golang/host' "$TS_MAKEFILE"
+          grep -Fq 'GO_PKG:=tailscale.com/cmd/tailscaled' "$TS_MAKEFILE"
+
+          echo "Tailscale version: $TS_VERSION"
+          echo "Tailscale source hash: $TS_HASH"
+          echo "========== SOURCE FILES =========="
+          find "$TS_SOURCE" -maxdepth 3 -type f -print | sort
+
+          {
+            echo "TS_VERSION=$TS_VERSION"
+            echo "TS_HASH=$TS_HASH"
+          } >> "$GITHUB_ENV"
+
+      # =====================================================
+      # 6. 下载并校验 ImmortalWrt SDK
+      # =====================================================
+
       - name: Download ImmortalWrt SDK
         shell: bash
         run: |
           set -Eeuo pipefail
+
           mkdir -p "$RUNNER_TEMP/sdk"
-          wget --progress=dot:giga --tries=5 --timeout=60 --waitretry=5 \
-            "$SDK_URL" -O "$RUNNER_TEMP/sdk.tar.zst"
+
+          wget \
+            --progress=dot:giga \
+            --tries=5 \
+            --timeout=60 \
+            --waitretry=5 \
+            "$SDK_URL" \
+            -O "$RUNNER_TEMP/sdk.tar.zst"
+
           test -s "$RUNNER_TEMP/sdk.tar.zst"
+          ls -lh "$RUNNER_TEMP/sdk.tar.zst"
 
           if [ -n "${SDK_SHA256:-}" ]; then
             printf '%s  %s\n' "$SDK_SHA256" "$RUNNER_TEMP/sdk.tar.zst" | sha256sum -c -
           else
-            echo "SDK_SHA256 not set; skipping SHA256 verification."
+            echo "SDK_SHA256 is empty; skipping SHA256 comparison."
           fi
 
           zstd -t "$RUNNER_TEMP/sdk.tar.zst"
           echo "SDK archive verification succeeded."
 
       # =====================================================
-      # 6. 解压 SDK
+      # 7. 解压 SDK 并自动定位 SDK 根目录
       # =====================================================
+
       - name: Extract SDK
         shell: bash
         run: |
           set -Eeuo pipefail
+
           SDK_EXTRACT_DIR="$RUNNER_TEMP/sdk"
           tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$SDK_EXTRACT_DIR"
 
-          SDK_DIR=""
-          while IFS= read -r file; do
-            candidate="$(dirname "$(dirname "$file")")"
-            if [ -f "$candidate/Makefile" ] && \
-               [ -f "$candidate/include/toplevel.mk" ] && \
-               [ -f "$candidate/scripts/feeds" ]; then
-              SDK_DIR="$candidate"
-              break
-            fi
-          done < <(find "$SDK_EXTRACT_DIR" -type f -path '*/include/toplevel.mk' -print)
+          TOPLEVEL_FILE="$(find "$SDK_EXTRACT_DIR" -type f -path '*/include/toplevel.mk' -print -quit)"
+          if [ -z "$TOPLEVEL_FILE" ]; then
+            echo "ERROR: SDK root not found"
+            find "$SDK_EXTRACT_DIR" -maxdepth 5 -print | head -200
+            exit 1
+          fi
 
-          [ -n "$SDK_DIR" ] || { echo "ERROR: SDK root not found"; exit 1; }
-          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
-          echo "SDK_DIR=$SDK_DIR"
+          SDK_DIR="$(dirname "$(dirname "$TOPLEVEL_FILE")")"
+
           test -f "$SDK_DIR/Makefile"
           test -f "$SDK_DIR/include/toplevel.mk"
+          test -f "$SDK_DIR/scripts/feeds"
+
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "SDK root: $SDK_DIR"
 
       # =====================================================
-      # 7. 更新并安装 SDK feeds
+      # 8. 验证 SDK 目标架构
       # =====================================================
-      - name: Update and install feeds
+
+      - name: Verify SDK environment
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
+
+          test -f Makefile
+          test -f include/toplevel.mk
+          test -f scripts/feeds
+          test -f .config
+
+          echo "========== SDK CONFIGURATION =========="
+          grep -E \
+            'CONFIG_VERSION_NUMBER|CONFIG_VERSION_CODE|CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' \
+            .config || true
+
+          grep -Fxq 'CONFIG_TARGET_x86=y' .config || {
+            echo "ERROR: SDK is not configured for x86"
+            exit 1
+          }
+          grep -Fxq 'CONFIG_TARGET_x86_64=y' .config || {
+            echo "ERROR: SDK is not configured for x86-64"
+            exit 1
+          }
+
+          echo "SDK verification succeeded."
+
+      # =====================================================
+      # 9. 更新并安装 SDK feeds
+      # =====================================================
+
+      - name: Update and install SDK feeds
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cd "$SDK_DIR"
+
+          echo "========== UPDATE FEEDS =========="
           ./scripts/feeds update -a
+
+          echo "========== INSTALL FEEDS =========="
           ./scripts/feeds install -a
 
+          test -f feeds/packages/lang/golang/golang-values.mk
           test -f feeds/packages/lang/golang/golang-package.mk
           test -f feeds/luci/luci.mk
           test -f feeds/packages/net/tailscale/Makefile
 
-          echo "========== SDK 默认 GO_DEFAULT_VERSION =========="
-          grep '^GO_DEFAULT_VERSION:=' feeds/packages/lang/golang/golang-values.mk || true
-
-          echo "========== 用户仓库 Tailscale 版本 =========="
-          sed -n 's/^PKG_VERSION:=//p' feeds/packages/net/tailscale/Makefile | head -n 1
-
+          echo "========== FEED COMMITS =========="
           for feed in feeds/packages feeds/luci; do
-            [ -d "$feed/.git" ] && echo "$feed: $(git -C "$feed" rev-parse HEAD)"
+            if [ -d "$feed/.git" ]; then
+              echo "$feed: $(git -C "$feed" rev-parse HEAD)"
+            fi
           done
 
       # =====================================================
-      # 8. 从官方 packages 更新 Go 工具链（保留自定义 Tailscale）
+      # 10. 从 ImmortalWrt 官方 packages 更新 Go 工具链
+      #     并按当前 Tailscale 版本检查 go.mod 要求
       # =====================================================
-      - name: Update Go toolchain from official packages
+
+      - name: Update Go toolchain and verify Tailscale requirements
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
 
           TMP_DIR="$(mktemp -d)"
           STAGE_GO=""
+
           cleanup() {
             rm -rf -- "$TMP_DIR"
-            [ -n "$STAGE_GO" ] && rm -rf -- "$STAGE_GO"
+            if [ -n "$STAGE_GO" ]; then
+              rm -rf -- "$STAGE_GO"
+            fi
           }
           trap cleanup EXIT
 
-          echo "========== 克隆官方 immortalwrt/packages =========="
+          echo "========== CLONE OFFICIAL IMMORTALWRT PACKAGES =========="
           git clone \
             --depth 1 \
             --branch "$PACKAGES_BRANCH" \
@@ -193,254 +355,445 @@ jobs:
             https://github.com/immortalwrt/packages.git \
             "$TMP_DIR/packages"
 
-          SRC="$TMP_DIR/packages"
-          GO_SRC="$SRC/lang/golang"
+          PACKAGES_SRC="$TMP_DIR/packages"
+          GO_SRC="$PACKAGES_SRC/lang/golang"
+          TS_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
 
-          echo "========== 官方仓库提交记录 =========="
-          git -C "$SRC" log -1 --format='Commit: %H%nDate: %cd%nSubject: %s' --date=iso
+          PACKAGES_COMMIT="$(git -C "$PACKAGES_SRC" rev-parse HEAD)"
+          echo "Official packages commit: $PACKAGES_COMMIT"
+          git -C "$PACKAGES_SRC" log -1 --format='Date: %cd%nSubject: %s' --date=iso
 
-          echo "========== 检查官方 Go 工具链 =========="
+          echo "========== READ TAILSCALE go.mod =========="
+          curl -fsSL \
+            --retry 5 \
+            --retry-delay 3 \
+            --retry-all-errors \
+            "https://raw.githubusercontent.com/tailscale/tailscale/v${TS_VERSION}/go.mod" \
+            -o "$TMP_DIR/tailscale.go.mod"
+
+          test -s "$TMP_DIR/tailscale.go.mod"
+          grep -Fxq 'module tailscale.com' "$TMP_DIR/tailscale.go.mod"
+
+          TS_GO_REQUIRED="$(awk '$1 == "go" {print $2; exit}' "$TMP_DIR/tailscale.go.mod")"
+          TS_JSON_VERSION="$(awk '$1 == "github.com/go-json-experiment/json" {print $2; exit}' "$TMP_DIR/tailscale.go.mod")"
+
+          if [[ ! "$TS_GO_REQUIRED" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Cannot parse Tailscale Go requirement: $TS_GO_REQUIRED"
+            exit 1
+          fi
+
+          if [ -z "$TS_JSON_VERSION" ]; then
+            echo "ERROR: Cannot find github.com/go-json-experiment/json in Tailscale go.mod"
+            exit 1
+          fi
+
+          echo "Tailscale version: $TS_VERSION"
+          echo "Tailscale requires Go: $TS_GO_REQUIRED"
+          echo "Tailscale JSON dependency: $TS_JSON_VERSION"
+
+          # 该旧版本曾与 Go 1.27 的 encoding/json/v2 变更发生编译冲突。
+          if [ "$TS_JSON_VERSION" = "v0.0.0-20250813024750-ebf49471dced" ]; then
+            echo "ERROR: Tailscale still references the known incompatible old JSON dependency."
+            exit 1
+          fi
+
+          echo "========== INSPECT OFFICIAL GO TOOLCHAIN =========="
           test -f "$GO_SRC/golang-values.mk"
           test -f "$GO_SRC/golang/Makefile"
           test -f "$GO_SRC/golang-bootstrap/Makefile"
-          test -f "$GO_SRC/golang1.27/Makefile"
 
           GO_DEFAULT_VERSION="$(sed -n 's/^GO_DEFAULT_VERSION:=//p' "$GO_SRC/golang-values.mk" | head -n 1)"
-          GO_MAJOR_MINOR="$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$GO_SRC/golang1.27/Makefile" | head -n 1)"
-          GO_PATCH="$(sed -n 's/^GO_VERSION_PATCH:=//p' "$GO_SRC/golang1.27/Makefile" | head -n 1)"
+          if [[ ! "$GO_DEFAULT_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Invalid GO_DEFAULT_VERSION: $GO_DEFAULT_VERSION"
+            exit 1
+          fi
+
+          GO_VERSION_MAKEFILE="$GO_SRC/golang${GO_DEFAULT_VERSION}/Makefile"
+          test -f "$GO_VERSION_MAKEFILE"
+
+          GO_MAJOR_MINOR="$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$GO_VERSION_MAKEFILE" | head -n 1)"
+          GO_PATCH="$(sed -n 's/^GO_VERSION_PATCH:=//p' "$GO_VERSION_MAKEFILE" | head -n 1)"
+          GO_VERSION_RC="$(sed -n 's/^GO_VERSION_RC:=//p' "$GO_VERSION_MAKEFILE" | head -n 1)"
+
+          if [ "$GO_MAJOR_MINOR" != "$GO_DEFAULT_VERSION" ]; then
+            echo "ERROR: Go default version and selected Go recipe do not match."
+            exit 1
+          fi
+          if [[ ! "$GO_PATCH" =~ ^[0-9]+$ ]] || [ -n "$GO_VERSION_RC" ]; then
+            echo "ERROR: Invalid or prerelease Go version: ${GO_MAJOR_MINOR}.${GO_PATCH}${GO_VERSION_RC}"
+            exit 1
+          fi
+
           GO_ACTUAL_VERSION="${GO_MAJOR_MINOR}.${GO_PATCH}"
+          echo "Official Go default: $GO_DEFAULT_VERSION"
+          echo "Official Go actual version: $GO_ACTUAL_VERSION"
 
-          echo "官方 GO_DEFAULT_VERSION: $GO_DEFAULT_VERSION"
-          echo "官方 golang1.27 实际版本: $GO_ACTUAL_VERSION"
+          # Go must be at least the version declared by this Tailscale release.
+          GO_MIN_VERSION="$(printf '%s\n' "$GO_ACTUAL_VERSION" "$TS_GO_REQUIRED" | sort -V | head -n 1)"
+          if [ "$GO_MIN_VERSION" != "$TS_GO_REQUIRED" ]; then
+            echo "ERROR: Official Go $GO_ACTUAL_VERSION is older than Tailscale's requirement $TS_GO_REQUIRED"
+            exit 1
+          fi
 
-          echo "========== 准备替换 golang 目录 =========="
+          echo "========== STAGE OFFICIAL GO FEED =========="
           mkdir -p feeds/packages/lang
           STAGE_GO="$(mktemp -d feeds/packages/lang/.golang-stage.XXXXXX)"
           cp -a "$GO_SRC/." "$STAGE_GO/"
-          test -f "$STAGE_GO/golang-values.mk"
-          test -f "$STAGE_GO/golang1.27/Makefile"
 
-          echo "========== 替换 golang feed =========="
+          test -f "$STAGE_GO/golang-values.mk"
+          test -f "$STAGE_GO/golang-package.mk"
+          test -f "$STAGE_GO/golang${GO_DEFAULT_VERSION}/Makefile"
+
           rm -rf feeds/packages/lang/golang
           mv "$STAGE_GO" feeds/packages/lang/golang
           STAGE_GO=""
 
-          echo "========== 验证替换结果 =========="
+          echo "========== VERIFY INSTALLED GO FEED =========="
           grep '^GO_DEFAULT_VERSION:=' feeds/packages/lang/golang/golang-values.mk
-          grep -E '^GO_VERSION_MAJOR_MINOR:=|^GO_VERSION_PATCH:=' feeds/packages/lang/golang/golang1.27/Makefile
+          grep -E '^GO_VERSION_MAJOR_MINOR:=|^GO_VERSION_PATCH:=' \
+            "feeds/packages/lang/golang/golang${GO_DEFAULT_VERSION}/Makefile"
 
-          echo "GO_TOOLCHAIN_VERSION=$GO_ACTUAL_VERSION" >> "$GITHUB_ENV"
-          echo "Go 工具链更新完成。"
+          {
+            echo "PACKAGES_COMMIT=$PACKAGES_COMMIT"
+            echo "GO_DEFAULT_VERSION=$GO_DEFAULT_VERSION"
+            echo "GO_TOOLCHAIN_VERSION=$GO_ACTUAL_VERSION"
+            echo "TS_GO_REQUIRED=$TS_GO_REQUIRED"
+            echo "TS_JSON_VERSION=$TS_JSON_VERSION"
+          } >> "$GITHUB_ENV"
+
+          echo "Go feed replacement and version checks succeeded."
 
       # =====================================================
-      # 9. 修正 Tailscale 的 Go host 依赖
+      # 11. 导入仓库内的 Tailscale，并重建 feed 索引
       # =====================================================
-      - name: Fix Tailscale golang host dependency
+
+      - name: Import local Tailscale package
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
 
-          TS_MAKEFILE="feeds/packages/net/tailscale/Makefile"
-          test -f "$TS_MAKEFILE"
+          TS_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
+          TS_TARGET="$SDK_DIR/feeds/packages/net/tailscale"
+          TS_STAGE=""
 
-          echo "========== 修正前 PKG_BUILD_DEPENDS =========="
-          grep -n 'PKG_BUILD_DEPENDS' "$TS_MAKEFILE" || true
+          cleanup() {
+            if [ -n "$TS_STAGE" ]; then
+              rm -rf -- "$TS_STAGE"
+            fi
+          }
+          trap cleanup EXIT
 
-          # 将 golang1.27/host 改回 golang/host，避免引用不存在的 host 目标
-          if grep -q 'golang1\.27/host' "$TS_MAKEFILE"; then
-            echo "发现 golang1.27/host，替换为 golang/host"
-            sed -i 's|golang1\.27/host|golang/host|g' "$TS_MAKEFILE"
-          else
-            echo "未发现 golang1.27/host，无需替换"
+          echo "========== STAGE LOCAL TAILSCALE =========="
+          mkdir -p feeds/packages/net
+          TS_STAGE="$(mktemp -d feeds/packages/net/.tailscale-stage.XXXXXX)"
+          cp -a "$TS_SOURCE/." "$TS_STAGE/"
+
+          test -f "$TS_STAGE/Makefile"
+          test -f "$TS_STAGE/files/tailscale.init"
+          test -f "$TS_STAGE/files/tailscale.conf"
+          grep -Fxq "PKG_VERSION:=$TS_VERSION" "$TS_STAGE/Makefile"
+
+          echo "========== REPLACE SDK FEED PACKAGE =========="
+          rm -rf "$TS_TARGET"
+          mv "$TS_STAGE" "$TS_TARGET"
+          TS_STAGE=""
+
+          # feeds install -a 在步骤 9 已安装过官方 Tailscale 链接。
+          # 先移除旧链接，再基于替换后的 feed 重新生成链接，避免重复安装状态影响结果。
+          rm -rf package/feeds/packages/tailscale
+
+          echo "========== REBUILD PACKAGES FEED INDEX =========="
+          ./scripts/feeds update -i packages
+
+          echo "========== INSTALL LOCAL TAILSCALE PACKAGE =========="
+          ./scripts/feeds install -p packages tailscale
+
+          test -e package/feeds/packages/tailscale/Makefile
+
+          RESOLVED_TAILSCALE="$(readlink -f package/feeds/packages/tailscale)"
+          EXPECTED_TAILSCALE="$(readlink -f "$TS_TARGET")"
+
+          echo "Resolved package: $RESOLVED_TAILSCALE"
+          echo "Expected package: $EXPECTED_TAILSCALE"
+
+          if [ "$RESOLVED_TAILSCALE" != "$EXPECTED_TAILSCALE" ]; then
+            echo "ERROR: SDK is not using the Tailscale package from this repository."
+            exit 1
           fi
 
-          echo "========== 修正后 PKG_BUILD_DEPENDS =========="
-          grep -n 'PKG_BUILD_DEPENDS' "$TS_MAKEFILE" || true
-
-          # 同时修正 golang 元包自身的依赖（如果存在）
-          GOLANG_MAKEFILE="feeds/packages/lang/golang/golang/Makefile"
-          if [ -f "$GOLANG_MAKEFILE" ] && grep -q 'golang1\.27/host' "$GOLANG_MAKEFILE"; then
-            echo "修正 golang 元包中的 golang1.27/host 依赖"
-            sed -i 's|golang1\.27/host|golang/host|g' "$GOLANG_MAKEFILE"
-          fi
-
-          echo "Tailscale 与 golang 元包依赖修正完成。"
+          grep '^PKG_VERSION:=' "$TS_TARGET/Makefile"
+          echo "Local Tailscale package import succeeded."
 
       # =====================================================
-      # 10. 下载并导入 LuCI 应用
+      # 12. 下载并导入 luci-app-tailscale-community
       # =====================================================
+
       - name: Download and import LuCI application
         shell: bash
         run: |
           set -Eeuo pipefail
-          LUCI_REPO="$RUNNER_TEMP/luci-app-tailscale-community"
-          git clone --depth=1 \
-            https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git \
-            "$LUCI_REPO"
 
-          LUCI_COMMIT="$(git -C "$LUCI_REPO" rev-parse HEAD)"
+          LUCI_REPO_DIR="$RUNNER_TEMP/luci-app-tailscale-community"
+
+          git clone \
+            --depth 1 \
+            "$LUCI_REPOSITORY" \
+            "$LUCI_REPO_DIR"
+
+          LUCI_COMMIT="$(git -C "$LUCI_REPO_DIR" rev-parse HEAD)"
           echo "LUCI_COMMIT=$LUCI_COMMIT" >> "$GITHUB_ENV"
           echo "LuCI commit: $LUCI_COMMIT"
 
-          if [ -f "$LUCI_REPO/Makefile" ]; then
-            LUCI_SOURCE="$LUCI_REPO"
-          elif [ -f "$LUCI_REPO/luci-app-tailscale-community/Makefile" ]; then
-            LUCI_SOURCE="$LUCI_REPO/luci-app-tailscale-community"
-          elif [ -f "$LUCI_REPO/applications/luci-app-tailscale-community/Makefile" ]; then
-            LUCI_SOURCE="$LUCI_REPO/applications/luci-app-tailscale-community"
+          if [ -f "$LUCI_REPO_DIR/luci-app-tailscale-community/Makefile" ]; then
+            LUCI_SOURCE="$LUCI_REPO_DIR/luci-app-tailscale-community"
+          elif [ -f "$LUCI_REPO_DIR/Makefile" ]; then
+            LUCI_SOURCE="$LUCI_REPO_DIR"
           else
-            echo "ERROR: Cannot locate LuCI Makefile"
+            echo "ERROR: Cannot locate luci-app-tailscale-community/Makefile"
             exit 1
           fi
 
-          echo "LUCI_SOURCE=$LUCI_SOURCE"
-          mkdir -p "$SDK_DIR/package/luci-app-tailscale-community"
-          cp -a "$LUCI_SOURCE/." "$SDK_DIR/package/luci-app-tailscale-community/"
-          test -f "$SDK_DIR/package/luci-app-tailscale-community/Makefile"
+          echo "LuCI source: $LUCI_SOURCE"
+
+          test -f "$LUCI_SOURCE/Makefile"
+          test -f "$LUCI_SOURCE/po/templates/community.pot"
+          test -f "$LUCI_SOURCE/po/zh_Hans/community.po"
+
+          LUCI_MAKEFILE="$LUCI_SOURCE/Makefile"
+          grep -Fq 'include $(TOPDIR)/feeds/luci/luci.mk' "$LUCI_MAKEFILE"
+          grep -Fq '+tailscale' "$LUCI_MAKEFILE"
+          grep -Fq '+ip-full' "$LUCI_MAKEFILE"
+          grep -Fq '+luci-base' "$LUCI_MAKEFILE"
+          grep -Fxq 'LUCI_PKGARCH:=all' "$LUCI_MAKEFILE"
+
+          echo "========== LUCI PACKAGE MAKEFILE =========="
+          cat "$LUCI_MAKEFILE"
+
+          echo "========== IMPORT LUCI =========="
+          LUCI_TARGET="$SDK_DIR/package/luci-app-tailscale-community"
+          rm -rf "$LUCI_TARGET"
+          mkdir -p "$LUCI_TARGET"
+          cp -a "$LUCI_SOURCE/." "$LUCI_TARGET/"
+
+          test -f "$LUCI_TARGET/Makefile"
+          test -f "$LUCI_TARGET/po/zh_Hans/community.po"
+
           echo "LuCI import succeeded."
 
       # =====================================================
-      # 11. 验证 LuCI 依赖
+      # 13. 配置 SDK：编译 Tailscale、LuCI 和简体中文翻译
       # =====================================================
-      - name: Verify LuCI package
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd "$SDK_DIR"
-          LUCI_MAKEFILE="package/luci-app-tailscale-community/Makefile"
-          grep -E 'LUCI_TITLE|LUCI_DEPENDS|LUCI_PKGARCH|luci.mk' "$LUCI_MAKEFILE" || true
 
-          if ! grep -q '+ip-full' "$LUCI_MAKEFILE"; then
-            echo "WARNING: LUCI_DEPENDS does not explicitly include +ip-full"
-          fi
-
-          if ! find feeds -maxdepth 5 -type d -name 'ucode' | grep -q .; then
-            echo "WARNING: ucode package directory not found in feeds"
-          fi
-
-      # =====================================================
-      # 12. 配置 SDK
-      # =====================================================
       - name: Prepare SDK configuration
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
+
+          # 删除旧值，避免 .config 中出现重复配置项。
+          sed -i -E \
+            '/^(CONFIG_PACKAGE_tailscale|CONFIG_PACKAGE_luci-app-tailscale-community|CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn|CONFIG_LUCI_LANG_zh_Hans)=/d' \
+            .config
+
+          cat >> .config <<'EOF'
+          CONFIG_PACKAGE_tailscale=m
+          CONFIG_PACKAGE_luci-app-tailscale-community=m
+          CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn=m
+          CONFIG_LUCI_LANG_zh_Hans=y
+          EOF
+
           make defconfig
-          grep -E 'CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' .config || true
 
-      # =====================================================
-      # 13. 重建 feed 索引并安装 Tailscale（依赖已修正）
-      # =====================================================
-      - name: Rebuild feed index and install Tailscale
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd "$SDK_DIR"
+          echo "========== FINAL PACKAGE CONFIGURATION =========="
+          grep -E \
+            '^CONFIG_PACKAGE_(tailscale|luci-app-tailscale-community|luci-i18n-tailscale-community-zh-cn)=|^CONFIG_LUCI_LANG_zh_Hans=|^CONFIG_USE_APK=' \
+            .config || true
 
-          echo "========== 重建 feed 索引 =========="
-          ./scripts/feeds update -i packages
+          for symbol in \
+            CONFIG_PACKAGE_tailscale \
+            CONFIG_PACKAGE_luci-app-tailscale-community \
+            CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn; do
+            if ! grep -Eq "^${symbol}=(m|y)$" .config; then
+              echo "ERROR: Required package is not enabled: $symbol"
+              exit 1
+            fi
+          done
 
-          echo "========== 安装 Tailscale =========="
-          ./scripts/feeds install -p packages tailscale
+          grep -Fxq 'CONFIG_LUCI_LANG_zh_Hans=y' .config || {
+            echo "ERROR: Simplified Chinese LuCI language is not enabled."
+            exit 1
+          }
 
-          echo "========== 验证 feed 链接 =========="
-          test -e package/feeds/packages/tailscale/Makefile
-          echo "Tailscale 安装成功，依赖已修正。"
+          if grep -Fxq 'CONFIG_USE_APK=y' .config; then
+            echo "Package format: APK"
+          else
+            echo "Package format: IPK"
+          fi
 
       # =====================================================
       # 14. 准备 Tailscale
       # =====================================================
+
       - name: Prepare Tailscale package
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
-          echo "========== PREPARE 使用的 Go 版本 =========="
-          grep -E '^GO_DEFAULT_VERSION:=' feeds/packages/lang/golang/golang-values.mk || true
-          make -j"$BUILD_JOBS" package/feeds/packages/tailscale/prepare V=s
+
+          echo "Tailscale version: $TS_VERSION"
+          echo "Tailscale Go requirement: $TS_GO_REQUIRED"
+          echo "Official Go toolchain: $GO_TOOLCHAIN_VERSION"
+
+          make -j"$BUILD_JOBS" \
+            package/feeds/packages/tailscale/prepare \
+            V=s
 
       # =====================================================
-      # 15. 编译 Tailscale（禁用 jsonv2 实验）
+      # 15. 多线程编译 Tailscale，并核对实际 host Go 版本
       # =====================================================
+
       - name: Compile Tailscale
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
 
           echo "========== TAILSCALE BUILD =========="
-          echo "Go 工具链（hostpkg）: $(staging_dir/hostpkg/go/bin/go version 2>/dev/null || echo '尚未安装')"
+          echo "Tailscale: $TS_VERSION"
+          echo "Required Go: $TS_GO_REQUIRED"
+          echo "Expected Go: $GO_TOOLCHAIN_VERSION"
           echo "Parallel jobs: $BUILD_JOBS"
 
-          # 关键：禁用 jsonv2 实验，避免旧版 go-json-experiment/json 在 Go 1.27 下编译失败
-          export GOEXPERIMENT=nojsonv2
-          echo "GOEXPERIMENT=$GOEXPERIMENT"
+          make -j"$BUILD_JOBS" \
+            package/feeds/packages/tailscale/compile \
+            V=s
 
-          make -j"$BUILD_JOBS" package/feeds/packages/tailscale/compile V=s
+          # golang-package.mk 使用此目录中的 host Go 进行交叉编译。
+          GO_BIN="$SDK_DIR/staging_dir/hostpkg/lib/go-${GO_DEFAULT_VERSION}/bin/go"
+          if [ ! -x "$GO_BIN" ]; then
+            echo "ERROR: Compiled host Go binary not found: $GO_BIN"
+            find "$SDK_DIR/staging_dir/hostpkg" -type f -path '*/bin/go' -print 2>/dev/null || true
+            exit 1
+          fi
+
+          GO_BINARY_VERSION="$("$GO_BIN" version | sed -n 's/^go version go\([^ ]*\).*/\1/p')"
+          if [ "$GO_BINARY_VERSION" != "$GO_TOOLCHAIN_VERSION" ]; then
+            echo "ERROR: Actual host Go is $GO_BINARY_VERSION, expected $GO_TOOLCHAIN_VERSION"
+            exit 1
+          fi
+
+          echo "GO_BINARY_VERSION=$GO_BINARY_VERSION" >> "$GITHUB_ENV"
+          echo "Actual host Go verified: $GO_BINARY_VERSION"
 
       # =====================================================
-      # 16. 编译 LuCI
+      # 16. 编译 LuCI 页面及简体中文翻译
       # =====================================================
-      - name: Compile LuCI
+
+      - name: Compile LuCI application
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
+
           echo "========== LUCI BUILD =========="
-          make -j"$BUILD_JOBS" package/luci-app-tailscale-community/compile V=s
+          echo "LuCI repository: $LUCI_REPOSITORY"
+          echo "LuCI commit: $LUCI_COMMIT"
+          echo "Parallel jobs: $BUILD_JOBS"
+
+          make -j"$BUILD_JOBS" \
+            package/luci-app-tailscale-community/compile \
+            V=s
 
       # =====================================================
-      # 17. 收集产物
+      # 17. 收集并严格检查编译产物
       # =====================================================
+
       - name: Collect build packages
         shell: bash
         run: |
           set -Eeuo pipefail
+
           cd "$SDK_DIR"
+
           DIST_DIR="$GITHUB_WORKSPACE/dist"
           mkdir -p "$DIST_DIR"
+
           test -d bin/packages
 
+          echo "========== SEARCH PACKAGES =========="
           find bin/packages -type f \
             \( \
               -name 'tailscale*.ipk' -o \
               -name 'tailscale*.apk' -o \
               -name 'luci-app-tailscale-community*.ipk' -o \
               -name 'luci-app-tailscale-community*.apk' -o \
-              -name 'luci-i18n-tailscale-zh-cn*.ipk' -o \
-              -name 'luci-i18n-tailscale-zh-cn*.apk' \
+              -name 'luci-i18n-tailscale-community-zh-cn*.ipk' -o \
+              -name 'luci-i18n-tailscale-community-zh-cn*.apk' \
             \) \
             -print -exec cp -v {} "$DIST_DIR/" \;
 
+          echo "========== OUTPUT FILES =========="
           ls -lah "$DIST_DIR"
 
-          find "$DIST_DIR" -maxdepth 1 -type f -name 'tailscale*' | grep -q .
-          find "$DIST_DIR" -maxdepth 1 -type f -name 'luci-app-tailscale-community*' | grep -q .
+          echo "========== VERIFY REQUIRED PACKAGES =========="
+          for package in \
+            tailscale \
+            luci-app-tailscale-community \
+            luci-i18n-tailscale-community-zh-cn; do
+            if ! find "$DIST_DIR" -maxdepth 1 -type f \
+              \( -name "${package}*.ipk" -o -name "${package}*.apk" \) \
+              | grep -q .; then
+              echo "ERROR: Required package was not produced: $package"
+              exit 1
+            fi
+          done
 
-          PACKAGE_COUNT="$(find "$DIST_DIR" -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) | wc -l)"
-          [ "$PACKAGE_COUNT" -ge 2 ] || { echo "ERROR: Expected at least two packages"; exit 1; }
+          PACKAGE_COUNT="$(find "$DIST_DIR" -maxdepth 1 -type f \
+            \( -name '*.ipk' -o -name '*.apk' \) | wc -l)"
+
+          if [ "$PACKAGE_COUNT" -lt 3 ]; then
+            echo "ERROR: Expected at least three packages, got $PACKAGE_COUNT"
+            exit 1
+          fi
+
           echo "Package count: $PACKAGE_COUNT"
+          echo "Package collection succeeded."
 
       # =====================================================
       # 18. 生成构建信息和 SHA256
       # =====================================================
-      - name: Generate build information
+
+      - name: Generate build information and SHA256
         shell: bash
         run: |
           set -Eeuo pipefail
-          TS_VERSION_FINAL="$(sed -n 's/^PKG_VERSION:=//p' "$SDK_DIR/feeds/packages/net/tailscale/Makefile" | head -n 1)"
 
-          cat > dist/BUILD_INFO.txt <<EOF
+          if grep -Fxq 'CONFIG_USE_APK=y' "$SDK_DIR/.config"; then
+            PACKAGE_FORMAT="APK"
+          else
+            PACKAGE_FORMAT="IPK"
+          fi
+
+          cat > "$GITHUB_WORKSPACE/dist/BUILD_INFO.txt" <<EOF
           Project: Tailscale for ImmortalWrt
           Target: x86-64
+          Package format: $PACKAGE_FORMAT
           SDK: $SDK_URL
-          Tailscale version: $TS_VERSION_FINAL
-          Tailscale source: user-provided feeds/packages/net/tailscale
-          Go toolchain: $GO_TOOLCHAIN_VERSION (from immortalwrt/packages $PACKAGES_BRANCH)
-          GOEXPERIMENT: nojsonv2
-          LuCI repository: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
+          Tailscale version: $TS_VERSION
+          Tailscale package hash: $TS_HASH
+          Tailscale required Go: $TS_GO_REQUIRED
+          Go toolchain version: $GO_TOOLCHAIN_VERSION
+          Actual host Go version: $GO_BINARY_VERSION
+          Go JSON dependency: $TS_JSON_VERSION
+          ImmortalWrt packages branch: $PACKAGES_BRANCH
+          ImmortalWrt packages commit: $PACKAGES_COMMIT
+          LuCI repository: $LUCI_REPOSITORY
           LuCI commit: $LUCI_COMMIT
           Build date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
           Build commit: $GITHUB_SHA
@@ -448,26 +801,39 @@ jobs:
           CPU threads: $(nproc)
           Build jobs: $BUILD_JOBS
           EOF
-          cd dist
-          sha256sum *.ipk *.apk BUILD_INFO.txt 2>/dev/null > SHA256SUMS || true
+
+          cd "$GITHUB_WORKSPACE/dist"
+
+          find . -maxdepth 1 -type f \
+            \( -name '*.ipk' -o -name '*.apk' -o -name 'BUILD_INFO.txt' \) \
+            -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+
           test -s SHA256SUMS
+
+          echo "========== BUILD INFO =========="
           cat BUILD_INFO.txt
+          echo
+          echo "========== SHA256SUMS =========="
           cat SHA256SUMS
 
       # =====================================================
-      # 19. 上传 Actions 产物
+      # 19. 上传 GitHub Actions 产物
       # =====================================================
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: tailscale-immortalwrt-x86-64
+          name: tailscale-immortalwrt-x86-64-${{ env.TS_VERSION }}
           path: dist/*
           if-no-files-found: error
           retention-days: 30
 
       # =====================================================
-      # 20. 发布 GitHub Release
+      # 20. 自动发布 GitHub Release
       # =====================================================
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -482,9 +848,12 @@ jobs:
             ## Tailscale for ImmortalWrt x86-64
 
             ### Build information
-            - Tailscale version: ${{ env.TS_VERSION }} (user-provided source)
-            - Go toolchain: ${{ env.GO_TOOLCHAIN_VERSION }} (from official immortalwrt/packages)
-            - GOEXPERIMENT: nojsonv2
+
+            - Tailscale version: ${{ env.TS_VERSION }}
+            - Required Go: ${{ env.TS_GO_REQUIRED }}
+            - Go toolchain: ${{ env.GO_TOOLCHAIN_VERSION }}
+            - Actual host Go: ${{ env.GO_BINARY_VERSION }}
+            - Go JSON dependency: ${{ env.TS_JSON_VERSION }}
             - Target: x86-64
             - SDK: ImmortalWrt
             - Runner: ubuntu-24.04
@@ -492,13 +861,24 @@ jobs:
             - Source commit: ${{ github.sha }}
 
             ### Included packages
+
             - Tailscale
             - LuCI Tailscale Community
-            - Chinese translation (if generated)
+            - Simplified Chinese translation
 
             ### Verification
-            SHA256 checksums are in `SHA256SUMS`.
-            Build information is in `BUILD_INFO.txt`.
+
+            SHA256 checksums are included in `SHA256SUMS`.
+            Build information is included in `BUILD_INFO.txt`.
+
+            ### Build source
+
+            https://github.com/${{ github.repository }}
+
+            ### Tailscale source
+
+            https://github.com/tailscale/tailscale
 
             ### LuCI source
+
             https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
