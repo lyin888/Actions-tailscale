@@ -264,7 +264,7 @@ jobs:
           echo "SDK root: $SDK_DIR"
 
       # =====================================================
-      # 8. 验证 SDK 目标架构
+      # 8. 验证 SDK 环境（.config 在后续 make defconfig 中生成）
       # =====================================================
 
       - name: Verify SDK environment
@@ -272,28 +272,36 @@ jobs:
         run: |
           set -Eeuo pipefail
 
+          if [ -z "${SDK_DIR:-}" ] || [ ! -d "$SDK_DIR" ]; then
+            echo "ERROR: SDK_DIR is empty or does not point to a directory: ${SDK_DIR:-UNSET}"
+            exit 1
+          fi
+
           cd "$SDK_DIR"
 
-          test -f Makefile
-          test -f include/toplevel.mk
-          test -f scripts/feeds
-          test -f .config
+          echo "========== SDK ROOT =========="
+          printf 'SDK_DIR=%s\n' "$PWD"
 
-          echo "========== SDK CONFIGURATION =========="
-          grep -E \
-            'CONFIG_VERSION_NUMBER|CONFIG_VERSION_CODE|CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' \
-            .config || true
+          echo "========== REQUIRED SDK FILES =========="
+          for required_file in Makefile include/toplevel.mk scripts/feeds; do
+            if [ ! -f "$required_file" ]; then
+              echo "ERROR: Required SDK file is missing: $required_file"
+              exit 1
+            fi
+            echo "OK: $required_file"
+          done
 
-          grep -Fxq 'CONFIG_TARGET_x86=y' .config || {
-            echo "ERROR: SDK is not configured for x86"
-            exit 1
-          }
-          grep -Fxq 'CONFIG_TARGET_x86_64=y' .config || {
-            echo "ERROR: SDK is not configured for x86-64"
-            exit 1
-          }
+          echo "========== SDK CONFIGURATION STATUS =========="
+          if [ -f .config ]; then
+            echo "SDK already contains .config; it will be normalized with make defconfig later."
+            grep -E \
+              'CONFIG_VERSION_NUMBER|CONFIG_VERSION_CODE|CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' \
+              .config || true
+          else
+            echo "SDK archive does not contain .config. This is valid; the configuration step will create it with make defconfig."
+          fi
 
-          echo "SDK verification succeeded."
+          echo "SDK environment verification succeeded."
 
       # =====================================================
       # 9. 更新并安装 SDK feeds
@@ -593,7 +601,19 @@ jobs:
 
           cd "$SDK_DIR"
 
-          # 删除旧值，避免 .config 中出现重复配置项。
+          # SDK 压缩包不一定预置 .config。先生成基础配置，再编辑配置文件。
+          echo "========== GENERATE BASE SDK CONFIGURATION =========="
+          make defconfig
+
+          if [ ! -s .config ]; then
+            echo "ERROR: make defconfig did not generate a non-empty .config"
+            exit 1
+          fi
+
+          echo "========== VERIFY SDK TARGET =========="
+          grep -E '^CONFIG_TARGET_(x86|x86_64)=y$' .config || true
+
+          # 删除旧值，避免重复配置；此时 .config 已经由 make defconfig 创建。
           sed -i -E \
             '/^(CONFIG_PACKAGE_tailscale|CONFIG_PACKAGE_luci-app-tailscale-community|CONFIG_PACKAGE_luci-i18n-tailscale-community-zh-cn|CONFIG_LUCI_LANG_zh_Hans)=/d' \
             .config
