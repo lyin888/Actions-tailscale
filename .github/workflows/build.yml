@@ -23,8 +23,9 @@ concurrency:
 
 env:
   SDK_URL: https://github.com/lyin888/Actions-x64/releases/download/2026.11.03-061400/immortalwrt-sdk-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-  # 可选：填入 SDK 的 SHA256 后，下载步骤会强制校验完整性
   SDK_SHA256: ""
+  # Tailscale 1.106.7 要求 Go >= 1.27.3
+  GO_VERSION: "1.27.4"
 
 jobs:
   build:
@@ -68,7 +69,6 @@ jobs:
             exit 1
           fi
 
-          # Tailscale (Go) 编译内存占用较高，按每任务 2.5 GiB 预留
           MEM_JOBS=$(( MEM_AVAILABLE_KB / 1024 / 2560 ))
           [ "$MEM_JOBS" -lt 1 ] && MEM_JOBS=1
 
@@ -179,15 +179,16 @@ jobs:
           test -f feeds/packages/lang/golang/golang-package.mk
           test -f feeds/luci/luci.mk
 
-          echo "========== AVAILABLE GOLANG VERSIONS =========="
-          ls -d feeds/packages/lang/golang/golang* 2>/dev/null || true
+          echo "========== EXISTING GOLANG PACKAGE =========="
+          grep -E '^GO_VERSION_MAJOR_MINOR|^PKG_VERSION' \
+            feeds/packages/lang/golang/Makefile | head -5 || true
 
           for feed in feeds/packages feeds/luci; do
             [ -d "$feed/.git" ] && echo "$feed: $(git -C "$feed" rev-parse HEAD)"
           done
 
       # =====================================================
-      # 9. 导入 Tailscale 并精确修正 Go 依赖
+      # 9. 导入 Tailscale（保留原始 golang/host 依赖）
       # =====================================================
       - name: Import Tailscale package
         shell: bash
@@ -205,21 +206,8 @@ jobs:
           test -f "$TS_TARGET/Makefile"
           grep -Fx 'PKG_NAME:=tailscale' "$TS_TARGET/Makefile"
 
-          TS_MAKEFILE="$TS_TARGET/Makefile"
-
-          echo "========== FIX GO DEPENDENCY (PRECISE) =========="
-          if grep -q 'golang1.27/host' "$TS_MAKEFILE"; then
-            echo "Already uses golang1.27/host"
-          elif grep -q '^PKG_BUILD_DEPENDS:.*golang/host' "$TS_MAKEFILE"; then
-            echo "Replacing golang/host -> golang1.27/host in PKG_BUILD_DEPENDS line"
-            sed -i '/^PKG_BUILD_DEPENDS:/ s|golang/host|golang1.27/host|' "$TS_MAKEFILE"
-          else
-            echo "Adding PKG_BUILD_DEPENDS:=golang1.27/host"
-            sed -i '/^PKG_NAME:=tailscale/a PKG_BUILD_DEPENDS:=golang1.27/host' "$TS_MAKEFILE"
-          fi
-
-          echo "========== MAKEFILE PKG_BUILD_DEPENDS (POST-FIX) =========="
-          grep -n 'PKG_BUILD_DEPENDS' "$TS_MAKEFILE"
+          echo "========== TAILSCALE MAKEFILE GO DEPENDENCY =========="
+          grep -n 'golang' "$TS_TARGET/Makefile"
 
           ./scripts/feeds update -i packages
           ./scripts/feeds install -p packages tailscale
@@ -227,7 +215,51 @@ jobs:
           echo "Tailscale import succeeded."
 
       # =====================================================
-      # 10. 下载 LuCI 应用
+      # 10. 覆盖 Go 工具链为 1.27.x
+      # =====================================================
+      - name: Prepare Go toolchain
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "========== DOWNLOAD GO TOOLCHAIN =========="
+          GO_TARBALL="go${GO_VERSION}.linux-amd64.tar.gz"
+          GO_URL="https://dl.google.com/go/${GO_TARBALL}"
+
+          wget --progress=dot:giga --tries=5 --timeout=60 \
+            "$GO_URL" -O "/tmp/${GO_TARBALL}"
+
+          echo "========== INSTALL GO TOOLCHAIN INTO SDK =========="
+          cd "$SDK_DIR"
+
+          # 清理旧的 hostpkg go 目录（如果存在）
+          rm -rf staging_dir/hostpkg/go
+          rm -rf staging_dir/hostpkg/lib/go-*
+
+          # 解压到临时目录，然后安装到 SDK 期望的路径
+          mkdir -p /tmp/go-extract
+          tar -xzf "/tmp/${GO_TARBALL}" -C /tmp/go-extract
+          mkdir -p staging_dir/hostpkg
+          mv /tmp/go-extract/go staging_dir/hostpkg/go
+
+          # 验证安装
+          staging_dir/hostpkg/go/bin/go version
+
+          echo "========== OVERRIDE GO VERSION IN SDK =========="
+          # 同时修正 golang 包的 Makefile 中的版本变量，
+          # 避免后续编译过程中使用旧版本号
+          GOLANG_MAKEFILE="feeds/packages/lang/golang/Makefile"
+          if [ -f "$GOLANG_MAKEFILE" ]; then
+            sed -i "s/^GO_VERSION_MAJOR_MINOR:=.*/GO_VERSION_MAJOR_MINOR:=1.27/" "$GOLANG_MAKEFILE"
+            sed -i "s/^GO_VERSION_PATCH:=.*/GO_VERSION_PATCH:=4/" "$GOLANG_MAKEFILE"
+            echo "Updated golang Makefile version variables:"
+            grep -E '^GO_VERSION_MAJOR_MINOR|^GO_VERSION_PATCH' "$GOLANG_MAKEFILE"
+          fi
+
+          echo "Go toolchain override succeeded."
+
+      # =====================================================
+      # 11. 下载 LuCI 应用
       # =====================================================
       - name: Download LuCI application
         shell: bash
@@ -242,7 +274,6 @@ jobs:
           echo "LUCI_COMMIT=$LUCI_COMMIT" >> "$GITHUB_ENV"
           echo "LuCI commit: $LUCI_COMMIT"
 
-          # 兼容根目录、子目录、applications/ 子目录三种结构
           if [ -f "$LUCI_REPO/Makefile" ]; then
             LUCI_SOURCE="$LUCI_REPO"
           elif [ -f "$LUCI_REPO/luci-app-tailscale-community/Makefile" ]; then
@@ -257,7 +288,6 @@ jobs:
           fi
 
           echo "LUCI_SOURCE=$LUCI_SOURCE"
-          echo "========== LUCI MAKEFILE =========="
           cat "$LUCI_SOURCE/Makefile"
 
           mkdir -p "$SDK_DIR/package/luci-app-tailscale-community"
@@ -266,7 +296,7 @@ jobs:
           echo "LuCI import succeeded."
 
       # =====================================================
-      # 11. 验证 LuCI 依赖（含 ucode 后端检查）
+      # 12. 验证 LuCI 依赖
       # =====================================================
       - name: Verify LuCI package
         shell: bash
@@ -275,28 +305,20 @@ jobs:
           cd "$SDK_DIR"
           LUCI_MAKEFILE="package/luci-app-tailscale-community/Makefile"
 
-          echo "========== LUCI PACKAGE METADATA =========="
           grep -E 'LUCI_TITLE|LUCI_DEPENDS|LUCI_PKGARCH|luci.mk' "$LUCI_MAKEFILE" || true
 
-          # 确认依赖已使用 ip-full（上游已从 +ip 迁移）
           if ! grep -q '+ip-full' "$LUCI_MAKEFILE"; then
             echo "WARNING: LUCI_DEPENDS does not explicitly include +ip-full"
           fi
 
-          # 该 LuCI 应用使用 ucode 作为后端，确认 feed 中可用
           if ! find feeds -maxdepth 5 -type d -name 'ucode' | grep -q .; then
             echo "WARNING: ucode package directory not found in feeds"
-          fi
-
-          # 确认 ip-full 在 feed 中存在
-          if ! find feeds -maxdepth 5 -type d -name 'ip-full' | grep -q .; then
-            echo "WARNING: ip-full package directory not found in feeds"
           fi
 
           find package/luci-app-tailscale-community -maxdepth 4 -type f -print | sort
 
       # =====================================================
-      # 12. 配置 SDK
+      # 13. 配置 SDK
       # =====================================================
       - name: Prepare SDK configuration
         shell: bash
@@ -307,7 +329,7 @@ jobs:
           grep -E 'CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' .config || true
 
       # =====================================================
-      # 13. 准备 Tailscale
+      # 14. 准备 Tailscale
       # =====================================================
       - name: Prepare Tailscale package
         shell: bash
@@ -317,7 +339,7 @@ jobs:
           make -j"$BUILD_JOBS" package/feeds/packages/tailscale/prepare V=s
 
       # =====================================================
-      # 14. 编译 Tailscale
+      # 15. 编译 Tailscale
       # =====================================================
       - name: Compile Tailscale
         shell: bash
@@ -325,11 +347,12 @@ jobs:
           set -Eeuo pipefail
           cd "$SDK_DIR"
           echo "========== TAILSCALE BUILD =========="
+          echo "Go version: $(staging_dir/hostpkg/go/bin/go version)"
           echo "Parallel jobs: $BUILD_JOBS"
           make -j"$BUILD_JOBS" package/feeds/packages/tailscale/compile V=s
 
       # =====================================================
-      # 15. 编译 LuCI
+      # 16. 编译 LuCI
       # =====================================================
       - name: Compile LuCI
         shell: bash
@@ -340,7 +363,7 @@ jobs:
           make -j"$BUILD_JOBS" package/luci-app-tailscale-community/compile V=s
 
       # =====================================================
-      # 16. 收集产物
+      # 17. 收集产物
       # =====================================================
       - name: Collect build packages
         shell: bash
@@ -372,7 +395,7 @@ jobs:
           echo "Package count: $PACKAGE_COUNT"
 
       # =====================================================
-      # 17. 生成构建信息和 SHA256
+      # 18. 生成构建信息和 SHA256
       # =====================================================
       - name: Generate build information
         shell: bash
@@ -383,6 +406,7 @@ jobs:
           Target: x86-64
           SDK: $SDK_URL
           Tailscale version: $TS_VERSION
+          Go version: $GO_VERSION
           LuCI repository: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
           LuCI commit: $LUCI_COMMIT
           Build date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
@@ -398,7 +422,7 @@ jobs:
           cat SHA256SUMS
 
       # =====================================================
-      # 18. 上传 Actions 产物
+      # 19. 上传 Actions 产物
       # =====================================================
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
@@ -409,7 +433,7 @@ jobs:
           retention-days: 30
 
       # =====================================================
-      # 19. 发布 GitHub Release
+      # 20. 发布 GitHub Release
       # =====================================================
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -426,6 +450,7 @@ jobs:
 
             ### Build information
             - Tailscale version: ${{ env.TS_VERSION }}
+            - Go version: ${{ env.GO_VERSION }}
             - Target: x86-64
             - SDK: ImmortalWrt
             - Runner: ubuntu-24.04
