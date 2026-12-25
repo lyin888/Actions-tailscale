@@ -1,0 +1,445 @@
+name: Build Tailscale for ImmortalWrt x86-64
+
+on:
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+    paths:
+      - 'feeds/packages/net/tailscale/**'
+      - '.github/workflows/build.yml'
+
+  release:
+    types:
+      - published
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tailscale-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SDK_URL: https://github.com/lyin888/Actions-x64/releases/download/2026.11.03-061400/immortalwrt-sdk-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+  # 可选：填入 SDK 的 SHA256 后，下载步骤会强制校验完整性
+  SDK_SHA256: ""
+
+jobs:
+  build:
+    name: Build Tailscale and LuCI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      # =====================================================
+      # 1. 获取构建仓库
+      # =====================================================
+      - name: Checkout build repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      # =====================================================
+      # 2. 检查 runner 硬件
+      # =====================================================
+      - name: Check runner hardware
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "========== RUNNER HARDWARE =========="
+          grep -m1 'model name' /proc/cpuinfo || true
+          echo "Logical CPUs: $(nproc)"
+          free -h
+          df -hT
+
+      # =====================================================
+      # 3. 自动检测编译线程
+      # =====================================================
+      - name: Detect optimal build jobs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          CPU_JOBS="$(nproc)"
+          MEM_AVAILABLE_KB="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          if [ -z "$MEM_AVAILABLE_KB" ] || [ "$MEM_AVAILABLE_KB" -le 0 ]; then
+            echo "ERROR: Cannot detect available memory"
+            exit 1
+          fi
+
+          # Tailscale (Go) 编译内存占用较高，按每任务 2.5 GiB 预留
+          MEM_JOBS=$(( MEM_AVAILABLE_KB / 1024 / 2560 ))
+          [ "$MEM_JOBS" -lt 1 ] && MEM_JOBS=1
+
+          BUILD_JOBS="$CPU_JOBS"
+          [ "$MEM_JOBS" -lt "$BUILD_JOBS" ] && BUILD_JOBS="$MEM_JOBS"
+          [ "$BUILD_JOBS" -lt 1 ] && BUILD_JOBS=1
+
+          echo "BUILD_JOBS=$BUILD_JOBS" >> "$GITHUB_ENV"
+          echo "CPU_JOBS=$CPU_JOBS, MEM_JOBS=$MEM_JOBS, BUILD_JOBS=$BUILD_JOBS"
+
+      # =====================================================
+      # 4. 安装编译依赖
+      # =====================================================
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ g++-multilib gawk \
+            gcc-multilib gettext git libncurses-dev libssl-dev \
+            python3 python3-setuptools rsync unzip zlib1g-dev \
+            file wget curl zstd
+          gcc --version
+          python3 --version
+          zstd --version
+
+      # =====================================================
+      # 5. 检查 Tailscale 源码
+      # =====================================================
+      - name: Verify Tailscale source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          TS_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
+          test -d "$TS_SOURCE"
+          test -f "$TS_SOURCE/Makefile"
+          grep -Fx 'PKG_NAME:=tailscale' "$TS_SOURCE/Makefile"
+
+          TS_VERSION="$(sed -n 's/^PKG_VERSION:=//p' "$TS_SOURCE/Makefile" | head -n 1)"
+          [ -n "$TS_VERSION" ] || { echo "ERROR: Cannot determine version"; exit 1; }
+          echo "TS_VERSION=$TS_VERSION" >> "$GITHUB_ENV"
+          echo "Tailscale version: $TS_VERSION"
+
+          echo "========== SOURCE FILES =========="
+          find "$TS_SOURCE" -maxdepth 2 -type f -print | sort
+
+      # =====================================================
+      # 6. 下载 SDK（含可选 SHA256 校验）
+      # =====================================================
+      - name: Download ImmortalWrt SDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/sdk"
+          wget --progress=dot:giga --tries=5 --timeout=60 --waitretry=5 \
+            "$SDK_URL" -O "$RUNNER_TEMP/sdk.tar.zst"
+          test -s "$RUNNER_TEMP/sdk.tar.zst"
+
+          if [ -n "${SDK_SHA256:-}" ]; then
+            echo "========== VERIFY SHA256 =========="
+            printf '%s  %s\n' "$SDK_SHA256" "$RUNNER_TEMP/sdk.tar.zst" | sha256sum -c -
+          else
+            echo "SDK_SHA256 not set; skipping SHA256 verification."
+          fi
+
+          zstd -t "$RUNNER_TEMP/sdk.tar.zst"
+          echo "SDK archive verification succeeded."
+
+      # =====================================================
+      # 7. 解压 SDK
+      # =====================================================
+      - name: Extract SDK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_EXTRACT_DIR="$RUNNER_TEMP/sdk"
+          tar --zstd -xf "$RUNNER_TEMP/sdk.tar.zst" -C "$SDK_EXTRACT_DIR"
+
+          SDK_DIR=""
+          while IFS= read -r file; do
+            candidate="$(dirname "$(dirname "$file")")"
+            if [ -f "$candidate/Makefile" ] && \
+               [ -f "$candidate/include/toplevel.mk" ] && \
+               [ -f "$candidate/scripts/feeds" ]; then
+              SDK_DIR="$candidate"
+              break
+            fi
+          done < <(find "$SDK_EXTRACT_DIR" -type f -path '*/include/toplevel.mk' -print)
+
+          [ -n "$SDK_DIR" ] || { echo "ERROR: SDK root not found"; exit 1; }
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "SDK_DIR=$SDK_DIR"
+          test -f "$SDK_DIR/Makefile"
+          test -f "$SDK_DIR/include/toplevel.mk"
+
+      # =====================================================
+      # 8. 更新并安装 SDK feeds
+      # =====================================================
+      - name: Update and install feeds
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          test -f feeds/packages/lang/golang/golang-package.mk
+          test -f feeds/luci/luci.mk
+
+          echo "========== AVAILABLE GOLANG VERSIONS =========="
+          ls -d feeds/packages/lang/golang/golang* 2>/dev/null || true
+
+          for feed in feeds/packages feeds/luci; do
+            [ -d "$feed/.git" ] && echo "$feed: $(git -C "$feed" rev-parse HEAD)"
+          done
+
+      # =====================================================
+      # 9. 导入 Tailscale 并精确修正 Go 依赖
+      # =====================================================
+      - name: Import Tailscale package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+
+          TS_SOURCE="$GITHUB_WORKSPACE/feeds/packages/net/tailscale"
+          TS_TARGET="$SDK_DIR/feeds/packages/net/tailscale"
+
+          rm -rf "$TS_TARGET"
+          mkdir -p "$TS_TARGET"
+          cp -a "$TS_SOURCE/." "$TS_TARGET/"
+
+          test -f "$TS_TARGET/Makefile"
+          grep -Fx 'PKG_NAME:=tailscale' "$TS_TARGET/Makefile"
+
+          TS_MAKEFILE="$TS_TARGET/Makefile"
+
+          echo "========== FIX GO DEPENDENCY (PRECISE) =========="
+          if grep -q 'golang1.27/host' "$TS_MAKEFILE"; then
+            echo "Already uses golang1.27/host"
+          elif grep -q '^PKG_BUILD_DEPENDS:.*golang/host' "$TS_MAKEFILE"; then
+            echo "Replacing golang/host -> golang1.27/host in PKG_BUILD_DEPENDS line"
+            sed -i '/^PKG_BUILD_DEPENDS:/ s|golang/host|golang1.27/host|' "$TS_MAKEFILE"
+          else
+            echo "Adding PKG_BUILD_DEPENDS:=golang1.27/host"
+            sed -i '/^PKG_NAME:=tailscale/a PKG_BUILD_DEPENDS:=golang1.27/host' "$TS_MAKEFILE"
+          fi
+
+          echo "========== MAKEFILE PKG_BUILD_DEPENDS (POST-FIX) =========="
+          grep -n 'PKG_BUILD_DEPENDS' "$TS_MAKEFILE"
+
+          ./scripts/feeds update -i packages
+          ./scripts/feeds install -p packages tailscale
+          test -e package/feeds/packages/tailscale/Makefile
+          echo "Tailscale import succeeded."
+
+      # =====================================================
+      # 10. 下载 LuCI 应用
+      # =====================================================
+      - name: Download LuCI application
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          LUCI_REPO="$RUNNER_TEMP/luci-app-tailscale-community"
+          git clone --depth=1 \
+            https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community.git \
+            "$LUCI_REPO"
+
+          LUCI_COMMIT="$(git -C "$LUCI_REPO" rev-parse HEAD)"
+          echo "LUCI_COMMIT=$LUCI_COMMIT" >> "$GITHUB_ENV"
+          echo "LuCI commit: $LUCI_COMMIT"
+
+          # 兼容根目录、子目录、applications/ 子目录三种结构
+          if [ -f "$LUCI_REPO/Makefile" ]; then
+            LUCI_SOURCE="$LUCI_REPO"
+          elif [ -f "$LUCI_REPO/luci-app-tailscale-community/Makefile" ]; then
+            LUCI_SOURCE="$LUCI_REPO/luci-app-tailscale-community"
+          elif [ -f "$LUCI_REPO/applications/luci-app-tailscale-community/Makefile" ]; then
+            LUCI_SOURCE="$LUCI_REPO/applications/luci-app-tailscale-community"
+          else
+            echo "ERROR: Cannot locate LuCI Makefile"
+            find "$LUCI_REPO" -maxdepth 3 -type d -print
+            find "$LUCI_REPO" -maxdepth 3 -name Makefile -print
+            exit 1
+          fi
+
+          echo "LUCI_SOURCE=$LUCI_SOURCE"
+          echo "========== LUCI MAKEFILE =========="
+          cat "$LUCI_SOURCE/Makefile"
+
+          mkdir -p "$SDK_DIR/package/luci-app-tailscale-community"
+          cp -a "$LUCI_SOURCE/." "$SDK_DIR/package/luci-app-tailscale-community/"
+          test -f "$SDK_DIR/package/luci-app-tailscale-community/Makefile"
+          echo "LuCI import succeeded."
+
+      # =====================================================
+      # 11. 验证 LuCI 依赖（含 ucode 后端检查）
+      # =====================================================
+      - name: Verify LuCI package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          LUCI_MAKEFILE="package/luci-app-tailscale-community/Makefile"
+
+          echo "========== LUCI PACKAGE METADATA =========="
+          grep -E 'LUCI_TITLE|LUCI_DEPENDS|LUCI_PKGARCH|luci.mk' "$LUCI_MAKEFILE" || true
+
+          # 确认依赖已使用 ip-full（上游已从 +ip 迁移）
+          if ! grep -q '+ip-full' "$LUCI_MAKEFILE"; then
+            echo "WARNING: LUCI_DEPENDS does not explicitly include +ip-full"
+          fi
+
+          # 该 LuCI 应用使用 ucode 作为后端，确认 feed 中可用
+          if ! find feeds -maxdepth 5 -type d -name 'ucode' | grep -q .; then
+            echo "WARNING: ucode package directory not found in feeds"
+          fi
+
+          # 确认 ip-full 在 feed 中存在
+          if ! find feeds -maxdepth 5 -type d -name 'ip-full' | grep -q .; then
+            echo "WARNING: ip-full package directory not found in feeds"
+          fi
+
+          find package/luci-app-tailscale-community -maxdepth 4 -type f -print | sort
+
+      # =====================================================
+      # 12. 配置 SDK
+      # =====================================================
+      - name: Prepare SDK configuration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          make defconfig
+          grep -E 'CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' .config || true
+
+      # =====================================================
+      # 13. 准备 Tailscale
+      # =====================================================
+      - name: Prepare Tailscale package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          make -j"$BUILD_JOBS" package/feeds/packages/tailscale/prepare V=s
+
+      # =====================================================
+      # 14. 编译 Tailscale
+      # =====================================================
+      - name: Compile Tailscale
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          echo "========== TAILSCALE BUILD =========="
+          echo "Parallel jobs: $BUILD_JOBS"
+          make -j"$BUILD_JOBS" package/feeds/packages/tailscale/compile V=s
+
+      # =====================================================
+      # 15. 编译 LuCI
+      # =====================================================
+      - name: Compile LuCI
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          echo "========== LUCI BUILD =========="
+          make -j"$BUILD_JOBS" package/luci-app-tailscale-community/compile V=s
+
+      # =====================================================
+      # 16. 收集产物
+      # =====================================================
+      - name: Collect build packages
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST_DIR"
+          test -d bin/packages
+
+          find bin/packages -type f \
+            \( \
+              -name 'tailscale*.ipk' -o \
+              -name 'tailscale*.apk' -o \
+              -name 'luci-app-tailscale-community*.ipk' -o \
+              -name 'luci-app-tailscale-community*.apk' -o \
+              -name 'luci-i18n-tailscale-zh-cn*.ipk' -o \
+              -name 'luci-i18n-tailscale-zh-cn*.apk' \
+            \) \
+            -print -exec cp -v {} "$DIST_DIR/" \;
+
+          ls -lah "$DIST_DIR"
+
+          find "$DIST_DIR" -maxdepth 1 -type f -name 'tailscale*' | grep -q .
+          find "$DIST_DIR" -maxdepth 1 -type f -name 'luci-app-tailscale-community*' | grep -q .
+
+          PACKAGE_COUNT="$(find "$DIST_DIR" -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) | wc -l)"
+          [ "$PACKAGE_COUNT" -ge 2 ] || { echo "ERROR: Expected at least two packages"; exit 1; }
+          echo "Package count: $PACKAGE_COUNT"
+
+      # =====================================================
+      # 17. 生成构建信息和 SHA256
+      # =====================================================
+      - name: Generate build information
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cat > dist/BUILD_INFO.txt <<EOF
+          Project: Tailscale for ImmortalWrt
+          Target: x86-64
+          SDK: $SDK_URL
+          Tailscale version: $TS_VERSION
+          LuCI repository: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
+          LuCI commit: $LUCI_COMMIT
+          Build date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
+          Build commit: $GITHUB_SHA
+          Runner: ubuntu-24.04
+          CPU threads: $(nproc)
+          Build jobs: $BUILD_JOBS
+          EOF
+          cd dist
+          sha256sum *.ipk *.apk BUILD_INFO.txt 2>/dev/null > SHA256SUMS || true
+          test -s SHA256SUMS
+          cat BUILD_INFO.txt
+          cat SHA256SUMS
+
+      # =====================================================
+      # 18. 上传 Actions 产物
+      # =====================================================
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: tailscale-immortalwrt-x86-64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      # =====================================================
+      # 19. 发布 GitHub Release
+      # =====================================================
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'release' && github.event.release.tag_name || format('tailscale-{0}-build-{1}', env.TS_VERSION, github.run_number) }}
+          name: Tailscale ${{ env.TS_VERSION }} - ImmortalWrt x86-64 Build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          files: dist/*
+          fail_on_unmatched_files: true
+          overwrite_files: true
+          make_latest: true
+          body: |
+            ## Tailscale for ImmortalWrt x86-64
+
+            ### Build information
+            - Tailscale version: ${{ env.TS_VERSION }}
+            - Target: x86-64
+            - SDK: ImmortalWrt
+            - Runner: ubuntu-24.04
+            - Build jobs: ${{ env.BUILD_JOBS }}
+            - Source commit: ${{ github.sha }}
+
+            ### Included packages
+            - Tailscale
+            - LuCI Tailscale Community
+            - Chinese translation (if generated)
+
+            ### Verification
+            SHA256 checksums are in `SHA256SUMS`.
+            Build information is in `BUILD_INFO.txt`.
+
+            ### LuCI source
+            https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
