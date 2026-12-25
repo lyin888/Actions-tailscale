@@ -472,7 +472,105 @@ jobs:
           echo "Go feed replacement and version checks succeeded."
 
       # =====================================================
-      # 11. 导入仓库内的 Tailscale，并重建 feed 索引
+      # 11. 强制重建 SDK 中实际使用的 Go host 工具链
+      # =====================================================
+
+      - name: Rebuild and verify actual Go host toolchain
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          cd "$SDK_DIR"
+
+          GO_HOST_PACKAGE="golang${GO_DEFAULT_VERSION}"
+          GO_META_LINK="package/feeds/packages/golang"
+          GO_VERSION_LINK="package/feeds/packages/${GO_HOST_PACKAGE}"
+          GO_HOST_ROOT="$SDK_DIR/staging_dir/hostpkg/lib/go-${GO_DEFAULT_VERSION}"
+          GO_BIN="$GO_HOST_ROOT/bin/go"
+
+          echo "========== NORMALIZE SDK CONFIGURATION =========="
+          # SDK 有可能没有预置 .config；先生成配置，才能安全调用 package host targets。
+          make defconfig
+          test -s .config
+          grep -E '^CONFIG_GOLANG_BUILD_BOOTSTRAP=|^CONFIG_GOLANG_EXTERNAL_BOOTSTRAP_ROOT=' .config || true
+
+          echo "========== ENSURE GO FEED PACKAGES ARE INSTALLED =========="
+          ./scripts/feeds install -p packages golang
+          ./scripts/feeds install -p packages "$GO_HOST_PACKAGE"
+
+          if [ ! -f "$GO_META_LINK/Makefile" ]; then
+            echo "ERROR: Go meta package link is missing: $GO_META_LINK/Makefile"
+            exit 1
+          fi
+          if [ ! -f "$GO_VERSION_LINK/Makefile" ]; then
+            echo "ERROR: Versioned Go package link is missing: $GO_VERSION_LINK/Makefile"
+            exit 1
+          fi
+
+          GO_RECIPE_MAJOR="$(sed -n 's/^GO_VERSION_MAJOR_MINOR:=//p' "$GO_VERSION_LINK/Makefile" | head -n 1)"
+          GO_RECIPE_PATCH="$(sed -n 's/^GO_VERSION_PATCH:=//p' "$GO_VERSION_LINK/Makefile" | head -n 1)"
+          GO_RECIPE_VERSION="${GO_RECIPE_MAJOR}.${GO_RECIPE_PATCH}"
+
+          if [ "$GO_RECIPE_VERSION" != "$GO_TOOLCHAIN_VERSION" ]; then
+            echo "ERROR: Installed Go recipe version ($GO_RECIPE_VERSION) differs from validated feed version ($GO_TOOLCHAIN_VERSION)."
+            exit 1
+          fi
+
+          echo "Go meta package: $GO_META_LINK"
+          echo "Go host recipe: $GO_VERSION_LINK"
+          echo "Expected Go host version: $GO_TOOLCHAIN_VERSION"
+
+          echo "========== SHOW SDK'S PREBUILT GO (DIAGNOSTIC) =========="
+          if [ -x "$GO_BIN" ]; then
+            "$GO_BIN" version || true
+          else
+            echo "No prebuilt Go binary exists at $GO_BIN"
+          fi
+
+          echo "========== CLEAN STALE GO HOST BUILD =========="
+          # 只替换 feed 源码不会更新 SDK 已经安装的 host Go 二进制。
+          # 清理 versioned host package 与 golang/host 元包，再删除旧 staging 安装。
+          make -j1 "package/feeds/packages/${GO_HOST_PACKAGE}/host/clean" V=s
+          make -j1 package/feeds/packages/golang/host/clean V=s
+          rm -rf -- "$GO_HOST_ROOT"
+
+          echo "========== REBUILD GO HOST TOOLCHAIN FROM UPDATED FEED =========="
+          make -j1 package/feeds/packages/golang/host/compile V=s
+
+          echo "========== VERIFY REAL GO HOST BINARY BEFORE TAILSCALE =========="
+          if [ ! -x "$GO_BIN" ]; then
+            echo "ERROR: Go host compiler was not installed: $GO_BIN"
+            find "$SDK_DIR/staging_dir/hostpkg" -type f -path '*/bin/go' -print 2>/dev/null || true
+            exit 1
+          fi
+
+          GO_BINARY_VERSION="$("$GO_BIN" version | sed -n 's/^go version go\([^ ]*\).*/\1/p')"
+          GO_BINARY_GOVERSION="$("$GO_BIN" env GOVERSION)"
+
+          echo "Go binary: $GO_BIN"
+          echo "Go version output: $("$GO_BIN" version)"
+          echo "Go env GOVERSION: $GO_BINARY_GOVERSION"
+
+          if [ "$GO_BINARY_VERSION" != "$GO_TOOLCHAIN_VERSION" ] || \
+             [ "$GO_BINARY_GOVERSION" != "go${GO_TOOLCHAIN_VERSION}" ]; then
+            echo "ERROR: Rebuilt Go host toolchain does not match the validated Go feed version."
+            echo "Expected: $GO_TOOLCHAIN_VERSION"
+            echo "Actual: $GO_BINARY_VERSION / $GO_BINARY_GOVERSION"
+            exit 1
+          fi
+
+          # 再次确认版本满足当前 Tailscale go.mod 的最低要求。
+          GO_MIN_VERSION="$(printf '%s\n' "$GO_BINARY_VERSION" "$TS_GO_REQUIRED" | sort -V | head -n 1)"
+          if [ "$GO_MIN_VERSION" != "$TS_GO_REQUIRED" ]; then
+            echo "ERROR: Rebuilt Go $GO_BINARY_VERSION is below Tailscale requirement $TS_GO_REQUIRED"
+            exit 1
+          fi
+
+          echo "GO_BINARY_VERSION=$GO_BINARY_VERSION" >> "$GITHUB_ENV"
+          echo "Actual Go host toolchain is ready: $GO_BINARY_VERSION"
+
+      # =====================================================
+      # 12. 导入仓库内的 Tailscale，并重建 feed 索引
       # =====================================================
 
       - name: Import local Tailscale package
@@ -535,7 +633,7 @@ jobs:
           echo "Local Tailscale package import succeeded."
 
       # =====================================================
-      # 12. 下载并导入 luci-app-tailscale-community
+      # 13. 下载并导入 luci-app-tailscale-community
       # =====================================================
 
       - name: Download and import LuCI application
@@ -591,7 +689,7 @@ jobs:
           echo "LuCI import succeeded."
 
       # =====================================================
-      # 13. 配置 SDK：编译 Tailscale、LuCI 和简体中文翻译
+      # 14. 配置 SDK：编译 Tailscale、LuCI 和简体中文翻译
       # =====================================================
 
       - name: Prepare SDK configuration
@@ -654,7 +752,7 @@ jobs:
           fi
 
       # =====================================================
-      # 14. 准备 Tailscale
+      # 15. 准备 Tailscale
       # =====================================================
 
       - name: Prepare Tailscale package
@@ -668,12 +766,21 @@ jobs:
           echo "Tailscale Go requirement: $TS_GO_REQUIRED"
           echo "Official Go toolchain: $GO_TOOLCHAIN_VERSION"
 
+          GO_BIN="$SDK_DIR/staging_dir/hostpkg/lib/go-${GO_DEFAULT_VERSION}/bin/go"
+          test -x "$GO_BIN"
+          ACTUAL_GO="$($GO_BIN env GOVERSION)"
+          if [ "$ACTUAL_GO" != "go${GO_TOOLCHAIN_VERSION}" ]; then
+            echo "ERROR: Wrong Go compiler selected before Tailscale prepare: $ACTUAL_GO"
+            exit 1
+          fi
+          echo "Verified Go compiler before Tailscale prepare: $ACTUAL_GO"
+
           make -j"$BUILD_JOBS" \
             package/feeds/packages/tailscale/prepare \
             V=s
 
       # =====================================================
-      # 15. 多线程编译 Tailscale，并核对实际 host Go 版本
+      # 16. 多线程编译 Tailscale，并核对实际 host Go 版本
       # =====================================================
 
       - name: Compile Tailscale
@@ -688,6 +795,15 @@ jobs:
           echo "Required Go: $TS_GO_REQUIRED"
           echo "Expected Go: $GO_TOOLCHAIN_VERSION"
           echo "Parallel jobs: $BUILD_JOBS"
+
+          GO_BIN="$SDK_DIR/staging_dir/hostpkg/lib/go-${GO_DEFAULT_VERSION}/bin/go"
+          test -x "$GO_BIN"
+          ACTUAL_GO="$($GO_BIN env GOVERSION)"
+          if [ "$ACTUAL_GO" != "go${GO_TOOLCHAIN_VERSION}" ]; then
+            echo "ERROR: Wrong Go compiler selected for Tailscale build: $ACTUAL_GO"
+            exit 1
+          fi
+          echo "Verified Go compiler for Tailscale build: $ACTUAL_GO"
 
           make -j"$BUILD_JOBS" \
             package/feeds/packages/tailscale/compile \
@@ -711,7 +827,7 @@ jobs:
           echo "Actual host Go verified: $GO_BINARY_VERSION"
 
       # =====================================================
-      # 16. 编译 LuCI 页面及简体中文翻译
+      # 17. 编译 LuCI 页面及简体中文翻译
       # =====================================================
 
       - name: Compile LuCI application
@@ -731,7 +847,7 @@ jobs:
             V=s
 
       # =====================================================
-      # 17. 收集并严格检查编译产物
+      # 18. 收集并严格检查编译产物
       # =====================================================
 
       - name: Collect build packages
@@ -786,7 +902,7 @@ jobs:
           echo "Package collection succeeded."
 
       # =====================================================
-      # 18. 生成构建信息和 SHA256
+      # 19. 生成构建信息和 SHA256
       # =====================================================
 
       - name: Generate build information and SHA256
@@ -839,7 +955,7 @@ jobs:
           cat SHA256SUMS
 
       # =====================================================
-      # 19. 上传 GitHub Actions 产物
+      # 20. 上传 GitHub Actions 产物
       # =====================================================
 
       - name: Upload build artifacts
@@ -851,7 +967,7 @@ jobs:
           retention-days: 30
 
       # =====================================================
-      # 20. 自动发布 GitHub Release
+      # 21. 自动发布 GitHub Release
       # =====================================================
 
       - name: Publish GitHub Release
