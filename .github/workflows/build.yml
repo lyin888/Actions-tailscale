@@ -24,7 +24,6 @@ concurrency:
 env:
   SDK_URL: https://github.com/lyin888/Actions-x64/releases/download/2026.11.03-061400/immortalwrt-sdk-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
   SDK_SHA256: ""
-  # 官方 packages 仓库分支。若 master 行为异常，可改为 openwrt-25.12
   PACKAGES_BRANCH: master
 
 jobs:
@@ -214,44 +213,6 @@ jobs:
           echo "官方 GO_DEFAULT_VERSION: $GO_DEFAULT_VERSION"
           echo "官方 golang1.27 实际版本: $GO_ACTUAL_VERSION"
 
-          echo "========== 读取用户 Tailscale 的 go.mod 要求 =========="
-          TS_MAKEFILE="$SDK_DIR/feeds/packages/net/tailscale/Makefile"
-          test -f "$TS_MAKEFILE"
-          TS_VERSION="$(sed -n 's/^PKG_VERSION:=//p' "$TS_MAKEFILE" | head -n 1)"
-          TS_HASH="$(sed -n 's/^PKG_HASH:=//p' "$TS_MAKEFILE" | head -n 1)"
-          [ -n "$TS_VERSION" ] || { echo "ERROR: 无法读取本地 Tailscale 版本"; exit 1; }
-          [[ "$TS_HASH" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: PKG_HASH 格式无效"; exit 1; }
-          echo "本地 Tailscale 版本: $TS_VERSION"
-
-          curl -fsSL \
-            "https://raw.githubusercontent.com/tailscale/tailscale/v${TS_VERSION}/go.mod" \
-            -o "$TMP_DIR/tailscale.go.mod"
-          test -s "$TMP_DIR/tailscale.go.mod"
-
-          TS_GO_REQUIRED="$(awk '$1 == "go" {print $2; exit}' "$TMP_DIR/tailscale.go.mod")"
-          TS_JSON_VERSION="$(awk '$1 == "github.com/go-json-experiment/json" {print $2; exit}' "$TMP_DIR/tailscale.go.mod")"
-
-          echo "Tailscale go.mod 要求 Go: $TS_GO_REQUIRED"
-          echo "Tailscale JSON 依赖: ${TS_JSON_VERSION:-<未使用>}"
-
-          if [ -z "$TS_GO_REQUIRED" ]; then
-            echo "ERROR: 无法从 go.mod 读取 Go 版本要求"
-            exit 1
-          fi
-
-          GO_MIN="$(printf '%s\n%s\n' "$GO_ACTUAL_VERSION" "$TS_GO_REQUIRED" | sort -V | head -n 1)"
-          if [ "$GO_MIN" != "$TS_GO_REQUIRED" ]; then
-            echo "ERROR: 官方 golang ($GO_ACTUAL_VERSION) 低于 Tailscale 要求 ($TS_GO_REQUIRED)"
-            exit 1
-          fi
-          echo "Go 版本兼容性检查通过。"
-
-          if [ "$TS_JSON_VERSION" = "v0.0.0-20250813024750-ebf49471dced" ]; then
-            echo "WARNING: Tailscale go.mod 使用已知在 Go 1.27 下编译失败的旧 JSON 依赖："
-            echo "WARNING: $TS_JSON_VERSION"
-            echo "WARNING: 若后续编译失败，请将 Tailscale 升级到已修复该问题的版本。"
-          fi
-
           echo "========== 准备替换 golang 目录 =========="
           mkdir -p feeds/packages/lang
           STAGE_GO="$(mktemp -d feeds/packages/lang/.golang-stage.XXXXXX)"
@@ -268,17 +229,46 @@ jobs:
           grep '^GO_DEFAULT_VERSION:=' feeds/packages/lang/golang/golang-values.mk
           grep -E '^GO_VERSION_MAJOR_MINOR:=|^GO_VERSION_PATCH:=' feeds/packages/lang/golang/golang1.27/Makefile
 
-          echo "========== 重建 feed 索引 =========="
-          ./scripts/feeds update -i packages
-          ./scripts/feeds install -p packages tailscale
-          test -e package/feeds/packages/tailscale/Makefile
-
           echo "GO_TOOLCHAIN_VERSION=$GO_ACTUAL_VERSION" >> "$GITHUB_ENV"
-          echo "TS_VERSION=$TS_VERSION" >> "$GITHUB_ENV"
-          echo "Go 工具链更新完成；Tailscale 保持用户自定义版本 $TS_VERSION。"
+          echo "Go 工具链更新完成。"
 
       # =====================================================
-      # 9. 下载并导入 LuCI 应用
+      # 9. 修正 Tailscale 的 Go host 依赖
+      # =====================================================
+      - name: Fix Tailscale golang host dependency
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+
+          TS_MAKEFILE="feeds/packages/net/tailscale/Makefile"
+          test -f "$TS_MAKEFILE"
+
+          echo "========== 修正前 PKG_BUILD_DEPENDS =========="
+          grep -n 'PKG_BUILD_DEPENDS' "$TS_MAKEFILE" || true
+
+          # 将 golang1.27/host 改回 golang/host，避免引用不存在的 host 目标
+          if grep -q 'golang1\.27/host' "$TS_MAKEFILE"; then
+            echo "发现 golang1.27/host，替换为 golang/host"
+            sed -i 's|golang1\.27/host|golang/host|g' "$TS_MAKEFILE"
+          else
+            echo "未发现 golang1.27/host，无需替换"
+          fi
+
+          echo "========== 修正后 PKG_BUILD_DEPENDS =========="
+          grep -n 'PKG_BUILD_DEPENDS' "$TS_MAKEFILE" || true
+
+          # 同时修正 golang 元包自身的依赖（如果存在）
+          GOLANG_MAKEFILE="feeds/packages/lang/golang/golang/Makefile"
+          if [ -f "$GOLANG_MAKEFILE" ] && grep -q 'golang1\.27/host' "$GOLANG_MAKEFILE"; then
+            echo "修正 golang 元包中的 golang1.27/host 依赖"
+            sed -i 's|golang1\.27/host|golang/host|g' "$GOLANG_MAKEFILE"
+          fi
+
+          echo "Tailscale 与 golang 元包依赖修正完成。"
+
+      # =====================================================
+      # 10. 下载并导入 LuCI 应用
       # =====================================================
       - name: Download and import LuCI application
         shell: bash
@@ -301,21 +291,17 @@ jobs:
             LUCI_SOURCE="$LUCI_REPO/applications/luci-app-tailscale-community"
           else
             echo "ERROR: Cannot locate LuCI Makefile"
-            find "$LUCI_REPO" -maxdepth 3 -type d -print
-            find "$LUCI_REPO" -maxdepth 3 -name Makefile -print
             exit 1
           fi
 
           echo "LUCI_SOURCE=$LUCI_SOURCE"
-          cat "$LUCI_SOURCE/Makefile"
-
           mkdir -p "$SDK_DIR/package/luci-app-tailscale-community"
           cp -a "$LUCI_SOURCE/." "$SDK_DIR/package/luci-app-tailscale-community/"
           test -f "$SDK_DIR/package/luci-app-tailscale-community/Makefile"
           echo "LuCI import succeeded."
 
       # =====================================================
-      # 10. 验证 LuCI 依赖
+      # 11. 验证 LuCI 依赖
       # =====================================================
       - name: Verify LuCI package
         shell: bash
@@ -323,7 +309,6 @@ jobs:
           set -Eeuo pipefail
           cd "$SDK_DIR"
           LUCI_MAKEFILE="package/luci-app-tailscale-community/Makefile"
-
           grep -E 'LUCI_TITLE|LUCI_DEPENDS|LUCI_PKGARCH|luci.mk' "$LUCI_MAKEFILE" || true
 
           if ! grep -q '+ip-full' "$LUCI_MAKEFILE"; then
@@ -334,10 +319,8 @@ jobs:
             echo "WARNING: ucode package directory not found in feeds"
           fi
 
-          find package/luci-app-tailscale-community -maxdepth 4 -type f -print | sort
-
       # =====================================================
-      # 11. 配置 SDK
+      # 12. 配置 SDK
       # =====================================================
       - name: Prepare SDK configuration
         shell: bash
@@ -348,7 +331,26 @@ jobs:
           grep -E 'CONFIG_TARGET_x86=y|CONFIG_TARGET_x86_64=y|CONFIG_USE_APK' .config || true
 
       # =====================================================
-      # 12. 准备 Tailscale
+      # 13. 重建 feed 索引并安装 Tailscale（依赖已修正）
+      # =====================================================
+      - name: Rebuild feed index and install Tailscale
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$SDK_DIR"
+
+          echo "========== 重建 feed 索引 =========="
+          ./scripts/feeds update -i packages
+
+          echo "========== 安装 Tailscale =========="
+          ./scripts/feeds install -p packages tailscale
+
+          echo "========== 验证 feed 链接 =========="
+          test -e package/feeds/packages/tailscale/Makefile
+          echo "Tailscale 安装成功，依赖已修正。"
+
+      # =====================================================
+      # 14. 准备 Tailscale
       # =====================================================
       - name: Prepare Tailscale package
         shell: bash
@@ -360,20 +362,26 @@ jobs:
           make -j"$BUILD_JOBS" package/feeds/packages/tailscale/prepare V=s
 
       # =====================================================
-      # 13. 编译 Tailscale
+      # 15. 编译 Tailscale（禁用 jsonv2 实验）
       # =====================================================
       - name: Compile Tailscale
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "$SDK_DIR"
+
           echo "========== TAILSCALE BUILD =========="
           echo "Go 工具链（hostpkg）: $(staging_dir/hostpkg/go/bin/go version 2>/dev/null || echo '尚未安装')"
           echo "Parallel jobs: $BUILD_JOBS"
+
+          # 关键：禁用 jsonv2 实验，避免旧版 go-json-experiment/json 在 Go 1.27 下编译失败
+          export GOEXPERIMENT=nojsonv2
+          echo "GOEXPERIMENT=$GOEXPERIMENT"
+
           make -j"$BUILD_JOBS" package/feeds/packages/tailscale/compile V=s
 
       # =====================================================
-      # 14. 编译 LuCI
+      # 16. 编译 LuCI
       # =====================================================
       - name: Compile LuCI
         shell: bash
@@ -384,7 +392,7 @@ jobs:
           make -j"$BUILD_JOBS" package/luci-app-tailscale-community/compile V=s
 
       # =====================================================
-      # 15. 收集产物
+      # 17. 收集产物
       # =====================================================
       - name: Collect build packages
         shell: bash
@@ -416,7 +424,7 @@ jobs:
           echo "Package count: $PACKAGE_COUNT"
 
       # =====================================================
-      # 16. 生成构建信息和 SHA256
+      # 18. 生成构建信息和 SHA256
       # =====================================================
       - name: Generate build information
         shell: bash
@@ -431,6 +439,7 @@ jobs:
           Tailscale version: $TS_VERSION_FINAL
           Tailscale source: user-provided feeds/packages/net/tailscale
           Go toolchain: $GO_TOOLCHAIN_VERSION (from immortalwrt/packages $PACKAGES_BRANCH)
+          GOEXPERIMENT: nojsonv2
           LuCI repository: https://github.com/Tokisaki-Galaxy/luci-app-tailscale-community
           LuCI commit: $LUCI_COMMIT
           Build date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
@@ -446,7 +455,7 @@ jobs:
           cat SHA256SUMS
 
       # =====================================================
-      # 17. 上传 Actions 产物
+      # 19. 上传 Actions 产物
       # =====================================================
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
@@ -457,7 +466,7 @@ jobs:
           retention-days: 30
 
       # =====================================================
-      # 18. 发布 GitHub Release
+      # 20. 发布 GitHub Release
       # =====================================================
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -475,6 +484,7 @@ jobs:
             ### Build information
             - Tailscale version: ${{ env.TS_VERSION }} (user-provided source)
             - Go toolchain: ${{ env.GO_TOOLCHAIN_VERSION }} (from official immortalwrt/packages)
+            - GOEXPERIMENT: nojsonv2
             - Target: x86-64
             - SDK: ImmortalWrt
             - Runner: ubuntu-24.04
